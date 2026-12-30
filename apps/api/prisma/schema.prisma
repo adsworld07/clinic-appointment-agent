@@ -1,0 +1,782 @@
+// Row-level security, permissions and the no-overlap constraint are in the migrations.
+// Conventions: UUID ids, timestamptz in UTC, snake_case tables/columns,
+// every tenant-owned table has tenant_id + Row Level Security (see migrations).
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────────── Identity ─────────────
+
+enum PlatformRole {
+  NONE
+  SUPER_ADMIN
+}
+
+model User {
+  id              String       @id @default(uuid()) @db.Uuid
+  email           String       @unique @db.Citext
+  passwordHash    String       @map("password_hash")
+  name            String
+  emailVerifiedAt DateTime?    @map("email_verified_at") @db.Timestamptz(3)
+  platformRole    PlatformRole @default(NONE) @map("platform_role")
+  failedLogins    Int          @default(0) @map("failed_logins")
+  lockedUntil     DateTime?    @map("locked_until") @db.Timestamptz(3)
+  lastLoginAt     DateTime?    @map("last_login_at") @db.Timestamptz(3)
+  /// Two-step login: authenticator secret (encrypted with ENCRYPTION_KEY), set during setup, active once totpEnabledAt is set.
+  totpSecretEnc   String?      @map("totp_secret_enc")
+  totpEnabledAt   DateTime?    @map("totp_enabled_at") @db.Timestamptz(3)
+  /// Last accepted 30-second time step, so a code cannot be used twice.
+  totpLastStep    Int?         @map("totp_last_step")
+  /// SHA-256 hashes of unused one-time recovery codes.
+  recoveryCodes   String[]     @default([]) @map("recovery_codes")
+  createdAt       DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  memberships   TenantUser[]
+  refreshTokens RefreshToken[]
+  emailTokens   EmailToken[]
+
+  @@map("users")
+}
+
+model RefreshToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  familyId  String    @map("family_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(3)
+  usedAt    DateTime? @map("used_at") @db.Timestamptz(3)
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz(3)
+  userAgent String?   @map("user_agent")
+  ip        String?
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([familyId])
+  @@map("refresh_tokens")
+}
+
+enum EmailTokenType {
+  VERIFY_EMAIL
+  RESET_PASSWORD
+}
+
+model EmailToken {
+  id        String         @id @default(uuid()) @db.Uuid
+  userId    String         @map("user_id") @db.Uuid
+  type      EmailTokenType
+  tokenHash String         @unique @map("token_hash")
+  expiresAt DateTime       @map("expires_at") @db.Timestamptz(3)
+  usedAt    DateTime?      @map("used_at") @db.Timestamptz(3)
+  createdAt DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, type])
+  @@map("email_tokens")
+}
+
+// ───────────── Tenancy ─────────────
+
+enum TenantStatus {
+  ONBOARDING
+  ACTIVE
+  SUSPENDED
+}
+
+enum BookingMode {
+  AUTO_CONFIRM
+  STAFF_APPROVAL
+}
+
+enum TenantRole {
+  OWNER
+  ADMIN
+  DOCTOR
+  STAFF
+}
+
+model Tenant {
+  id                   String       @id @default(uuid()) @db.Uuid
+  name                 String
+  slug                 String       @unique
+  timezone             String       @default("Asia/Kolkata")
+  country              String       @default("IN") @db.Char(2)
+  phone                String?
+  email                String?
+  addressLine          String?      @map("address_line")
+  city                 String?
+  state                String?
+  postalCode           String?      @map("postal_code")
+  description          String?
+  status               TenantStatus @default(ONBOARDING)
+  onboardingStep       Int          @default(2) @map("onboarding_step")
+  suspendedAt          DateTime?    @map("suspended_at") @db.Timestamptz(3)
+  /// Appointment settings (onboarding step 6)
+  bookingMode          BookingMode  @default(AUTO_CONFIRM) @map("booking_mode")
+  bookingHorizonDays   Int          @default(30) @map("booking_horizon_days")
+  minNoticeMinutes     Int          @default(60) @map("min_notice_minutes")
+  /// Patient notifications on WhatsApp
+  reminder24h          Boolean      @default(true) @map("reminder_24h")
+  reminder2h           Boolean      @default(true) @map("reminder_2h")
+  notifyOnChanges      Boolean      @default(true) @map("notify_on_changes")
+  /// Message patients marked as no-show, offering a new time.
+  noShowMessage        Boolean      @default(true) @map("no_show_message")
+  /// Ask patients for feedback a few hours after a completed visit.
+  feedbackMessage      Boolean      @default(false) @map("feedback_message")
+  /// Optional link (e.g. Google reviews) included in the feedback message.
+  feedbackLink         String?      @map("feedback_link")
+  /// Message patients on the follow-up date a doctor set after a visit.
+  followUpMessage      Boolean      @default(true) @map("follow_up_message")
+  /// Subscription. No plan = no limits.
+  planId               String?      @map("plan_id") @db.Uuid
+  /// Delete WhatsApp message text older than this many days (null = keep).
+  messageRetentionDays Int?         @map("message_retention_days")
+  createdAt            DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt            DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  members           TenantUser[]
+  invitations       Invitation[]
+  patients          Patient[]
+  appointments      Appointment[]
+  appointmentEvents AppointmentEvent[]
+  whatsappAccount   WhatsAppAccount?
+  aiSettings        AiSettings?
+  knowledgeItems    KnowledgeItem[]
+  aiUsage           AiUsageLog[]
+  waTemplates       WaTemplate[]
+  notifications     AppointmentNotification[]
+  conversations     Conversation[]
+  messages          Message[]
+  handovers         HandoverEvent[]
+  doctors           Doctor[]
+  hours             ClinicHours[]
+  holidays          ClinicHoliday[]
+  doctorAvail       DoctorAvailability[]
+  doctorTimeOff     DoctorTimeOff[]
+  auditLogs         AuditLog[]
+  plan              Plan?                     @relation(fields: [planId], references: [id])
+
+  @@map("tenants")
+}
+
+model TenantUser {
+  id             String     @id @default(uuid()) @db.Uuid
+  tenantId       String     @map("tenant_id") @db.Uuid
+  userId         String     @map("user_id") @db.Uuid
+  role           TenantRole
+  doctorId       String?    @map("doctor_id") @db.Uuid
+  /// Email this member when a patient needs a person (owners, admins and staff; doctors opt in).
+  handoverAlerts Boolean    @default(true) @map("handover_alerts")
+  createdAt      DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, userId])
+  @@index([userId])
+  @@map("tenant_users")
+}
+
+/// Clinic opening hours, local clinic time. Several rows per weekday = breaks.
+model ClinicHours {
+  id        String   @id @default(uuid()) @db.Uuid
+  tenantId  String   @map("tenant_id") @db.Uuid
+  weekday   Int      @db.SmallInt // 0 = Sunday … 6 = Saturday
+  startTime String   @map("start_time") @db.Char(5) // "HH:MM"
+  endTime   String   @map("end_time") @db.Char(5)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, weekday])
+  @@map("clinic_hours")
+}
+
+model ClinicHoliday {
+  id        String   @id @default(uuid()) @db.Uuid
+  tenantId  String   @map("tenant_id") @db.Uuid
+  date      DateTime @db.Date
+  name      String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, date])
+  @@map("clinic_holidays")
+}
+
+// ───────────── Doctors & scheduling ─────────────
+
+model Doctor {
+  id                   String    @id @default(uuid()) @db.Uuid
+  tenantId             String    @map("tenant_id") @db.Uuid
+  name                 String
+  specialisations      String[]
+  qualifications       String?
+  bio                  String?
+  consultationFeeMinor Int       @map("consultation_fee_minor") // paise
+  currency             String    @default("INR") @db.Char(3)
+  slotDurationMin      Int       @default(15) @map("slot_duration_min")
+  bufferMin            Int       @default(0) @map("buffer_min")
+  isBookable           Boolean   @default(true) @map("is_bookable")
+  createdAt            DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt            DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt            DateTime? @map("deleted_at") @db.Timestamptz(3)
+
+  tenant       Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  availability DoctorAvailability[]
+  timeOff      DoctorTimeOff[]
+  appointments Appointment[]
+
+  @@unique([tenantId, id]) // lets child tables use a composite FK that pins the tenant
+  @@index([tenantId, deletedAt])
+  @@map("doctors")
+}
+
+/// Weekly working-hours rule for a doctor, local clinic time.
+model DoctorAvailability {
+  id        String   @id @default(uuid()) @db.Uuid
+  tenantId  String   @map("tenant_id") @db.Uuid
+  doctorId  String   @map("doctor_id") @db.Uuid
+  weekday   Int      @db.SmallInt
+  startTime String   @map("start_time") @db.Char(5)
+  endTime   String   @map("end_time") @db.Char(5)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  doctor Doctor @relation(fields: [tenantId, doctorId], references: [tenantId, id], onDelete: Cascade)
+
+  @@index([tenantId, doctorId, weekday])
+  @@map("doctor_availability")
+}
+
+model DoctorTimeOff {
+  id        String   @id @default(uuid()) @db.Uuid
+  tenantId  String   @map("tenant_id") @db.Uuid
+  doctorId  String   @map("doctor_id") @db.Uuid
+  startsAt  DateTime @map("starts_at") @db.Timestamptz(3)
+  endsAt    DateTime @map("ends_at") @db.Timestamptz(3)
+  reason    String?
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  doctor Doctor @relation(fields: [tenantId, doctorId], references: [tenantId, id], onDelete: Cascade)
+
+  @@index([tenantId, doctorId, startsAt])
+  @@map("doctor_time_off")
+}
+
+// ───────────── Audit ─────────────
+
+model AuditLog {
+  id          String   @id @default(uuid()) @db.Uuid
+  tenantId    String?  @map("tenant_id") @db.Uuid
+  actorUserId String?  @map("actor_user_id") @db.Uuid
+  action      String
+  entityType  String?  @map("entity_type")
+  entityId    String?  @map("entity_id")
+  ip          String?
+  userAgent   String?  @map("user_agent")
+  metadata    Json?
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant Tenant? @relation(fields: [tenantId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, createdAt])
+  @@index([actorUserId, createdAt])
+  @@map("audit_logs")
+}
+
+// ───────────── Staff invitations ─────────────
+
+model Invitation {
+  id          String     @id @default(uuid()) @db.Uuid
+  tenantId    String     @map("tenant_id") @db.Uuid
+  email       String     @db.Citext
+  role        TenantRole
+  tokenHash   String     @unique @map("token_hash")
+  invitedById String     @map("invited_by_id") @db.Uuid
+  expiresAt   DateTime   @map("expires_at") @db.Timestamptz(3)
+  acceptedAt  DateTime?  @map("accepted_at") @db.Timestamptz(3)
+  revokedAt   DateTime?  @map("revoked_at") @db.Timestamptz(3)
+  createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, email])
+  @@map("invitations")
+}
+
+// ───────────── Patients & appointments ─────────────
+
+enum ConsentStatus {
+  UNKNOWN
+  GRANTED
+  WITHDRAWN
+}
+
+model Patient {
+  id            String        @id @default(uuid()) @db.Uuid
+  tenantId      String        @map("tenant_id") @db.Uuid
+  /// E.164 without '+', the same form WhatsApp uses as wa_id (e.g. 919876543210).
+  /// Family members share their contact's phone.
+  phone         String
+  /// '' for the person who owns the WhatsApp number; the member's own id for a family member.
+  memberKey     String        @default("") @map("member_key")
+  /// Set for a family member (child, parent, spouse…) booked through someone else's WhatsApp.
+  contactId     String?       @map("contact_id") @db.Uuid
+  /// How the family member is related to the contact, in the contact's words (e.g. "son").
+  relation      String?
+  name          String?
+  email         String?
+  dateOfBirth   DateTime?     @map("date_of_birth") @db.Date
+  notes         String?
+  consentStatus ConsentStatus @default(UNKNOWN) @map("consent_status")
+  consentAt     DateTime?     @map("consent_at") @db.Timestamptz(3)
+  optedOutAt    DateTime?     @map("opted_out_at") @db.Timestamptz(3)
+  createdAt     DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt     DateTime?     @map("deleted_at") @db.Timestamptz(3)
+
+  tenant        Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  contact       Patient?       @relation("Family", fields: [tenantId, contactId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+  family        Patient[]      @relation("Family")
+  appointments  Appointment[]
+  conversations Conversation[]
+
+  @@unique([tenantId, phone, memberKey])
+  @@unique([tenantId, id])
+  @@index([tenantId, contactId])
+  @@index([tenantId, name])
+  @@map("patients")
+}
+
+enum AppointmentStatus {
+  PENDING
+  CONFIRMED
+  RESCHEDULED
+  CANCELLED
+  COMPLETED
+  NO_SHOW
+}
+
+enum AppointmentSource {
+  WHATSAPP_AI
+  STAFF
+}
+
+enum ActorType {
+  PATIENT
+  AI
+  STAFF
+  SYSTEM
+}
+
+model Appointment {
+  id                String            @id @default(uuid()) @db.Uuid
+  tenantId          String            @map("tenant_id") @db.Uuid
+  doctorId          String            @map("doctor_id") @db.Uuid
+  patientId         String            @map("patient_id") @db.Uuid
+  startsAt          DateTime          @map("starts_at") @db.Timestamptz(3)
+  endsAt            DateTime          @map("ends_at") @db.Timestamptz(3)
+  status            AppointmentStatus
+  source            AppointmentSource
+  reason            String?
+  rescheduledFromId String?           @unique @map("rescheduled_from_id") @db.Uuid
+  cancelledReason   String?           @map("cancelled_reason")
+  /// Local date the doctor wants to see the patient again; the patient is messaged that day.
+  followUpOn        DateTime?         @map("follow_up_on") @db.Date
+  createdByUserId   String?           @map("created_by_user_id") @db.Uuid
+  createdAt         DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime          @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant          Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  doctor          Doctor             @relation(fields: [tenantId, doctorId], references: [tenantId, id])
+  patient         Patient            @relation(fields: [tenantId, patientId], references: [tenantId, id])
+  rescheduledFrom Appointment?       @relation("Reschedule", fields: [rescheduledFromId], references: [id])
+  rescheduledTo   Appointment?       @relation("Reschedule")
+  events          AppointmentEvent[]
+
+  @@index([tenantId, doctorId, startsAt])
+  @@index([tenantId, patientId, startsAt])
+  @@index([tenantId, status, startsAt])
+  @@map("appointments")
+}
+
+model AppointmentEvent {
+  id            String             @id @default(uuid()) @db.Uuid
+  tenantId      String             @map("tenant_id") @db.Uuid
+  appointmentId String             @map("appointment_id") @db.Uuid
+  type          String
+  fromStatus    AppointmentStatus? @map("from_status")
+  toStatus      AppointmentStatus? @map("to_status")
+  actorType     ActorType          @map("actor_type")
+  actorId       String?            @map("actor_id") @db.Uuid
+  payload       Json?
+  createdAt     DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant      Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  appointment Appointment @relation(fields: [appointmentId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, appointmentId, createdAt])
+  @@map("appointment_events")
+}
+
+// ───────────── WhatsApp ─────────────
+
+enum WaProvider {
+  MOCK
+  CLOUD
+}
+
+enum WaAccountStatus {
+  CONNECTED
+  /// Meta no longer accepts our access (revoked, expired or removed). Sending stops until the clinic reconnects.
+  NEEDS_RECONNECT
+  DISCONNECTED
+  ERROR
+}
+
+/// One WhatsApp Business number per clinic. Inbound webhooks are routed by phone_number_id.
+model WhatsAppAccount {
+  id                  String          @id @default(uuid()) @db.Uuid
+  tenantId            String          @unique @map("tenant_id") @db.Uuid
+  provider            WaProvider
+  status              WaAccountStatus
+  wabaId              String?         @map("waba_id")
+  businessId          String?         @map("business_id")
+  phoneNumberId       String          @map("phone_number_id")
+  displayPhoneNumber  String          @map("display_phone_number")
+  verifiedName        String?         @map("verified_name")
+  qualityRating       String?         @map("quality_rating")
+  /// AES-256-GCM encrypted; never returned by the API.
+  accessTokenEnc      String?         @map("access_token_enc")
+  registrationPinEnc  String?         @map("registration_pin_enc")
+  /// Connected by hand with a token from Meta's developer dashboard (test number), not Embedded Signup.
+  /// Only possible when WHATSAPP_DEV_CONNECT is on; never used for sending in production.
+  developerConnection Boolean         @default(false) @map("developer_connection")
+  connectedAt         DateTime?       @map("connected_at") @db.Timestamptz(3)
+  disconnectedAt      DateTime?       @map("disconnected_at") @db.Timestamptz(3)
+  lastError           String?         @map("last_error")
+  createdAt           DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt           DateTime        @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([phoneNumberId])
+  @@map("whatsapp_accounts")
+}
+
+enum ConversationMode {
+  AI
+  HUMAN
+}
+
+enum ConversationStatus {
+  OPEN
+  CLOSED
+}
+
+model Conversation {
+  id                 String             @id @default(uuid()) @db.Uuid
+  tenantId           String             @map("tenant_id") @db.Uuid
+  patientId          String             @map("patient_id") @db.Uuid
+  /// Patient's WhatsApp ID (E.164 digits)
+  waId               String             @map("wa_id")
+  status             ConversationStatus @default(OPEN)
+  mode               ConversationMode   @default(AI)
+  assignedUserId     String?            @map("assigned_user_id") @db.Uuid
+  needsAttention     Boolean            @default(false) @map("needs_attention")
+  attentionReason    String?            @map("attention_reason")
+  unreadCount        Int                @default(0) @map("unread_count")
+  lastMessageAt      DateTime           @default(now()) @map("last_message_at") @db.Timestamptz(3)
+  lastInboundAt      DateTime?          @map("last_inbound_at") @db.Timestamptz(3)
+  lastMessagePreview String?            @map("last_message_preview")
+  /// A booking/reschedule/cancel the assistant proposed, waiting for the patient to tap Confirm.
+  pendingAction      Json?              @map("pending_action")
+  /// When staff last took over or replied. The assistant takes the chat back after the clinic's idle limit.
+  handedOverAt       DateTime?          @map("handed_over_at") @db.Timestamptz(3)
+  /// Last time staff were alerted about this chat (alerts are throttled).
+  alertedAt          DateTime?          @map("alerted_at") @db.Timestamptz(3)
+  createdAt          DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt          DateTime           @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant    Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  patient   Patient         @relation(fields: [tenantId, patientId], references: [tenantId, id])
+  messages  Message[]
+  handovers HandoverEvent[]
+
+  @@unique([tenantId, patientId])
+  @@unique([tenantId, id])
+  @@index([tenantId, status, lastMessageAt])
+  @@map("conversations")
+}
+
+enum MessageDirection {
+  INBOUND
+  OUTBOUND
+}
+
+enum MessageStatus {
+  RECEIVED
+  QUEUED
+  SENT
+  DELIVERED
+  READ
+  FAILED
+}
+
+enum SenderType {
+  PATIENT
+  AI
+  STAFF
+  SYSTEM
+}
+
+model Message {
+  id               String           @id @default(uuid()) @db.Uuid
+  tenantId         String           @map("tenant_id") @db.Uuid
+  conversationId   String           @map("conversation_id") @db.Uuid
+  direction        MessageDirection
+  /// Meta's message ID (wamid). Unique, which makes duplicate webhook deliveries harmless.
+  waMessageId      String?          @unique @map("wa_message_id")
+  type             String
+  body             String?
+  payload          Json?
+  status           MessageStatus
+  senderType       SenderType       @map("sender_type")
+  senderUserId     String?          @map("sender_user_id") @db.Uuid
+  errorCode        String?          @map("error_code")
+  errorMessage     String?          @map("error_message")
+  pricingCategory  String?          @map("pricing_category")
+  billable         Boolean?
+  sentAt           DateTime?        @map("sent_at") @db.Timestamptz(3)
+  deliveredAt      DateTime?        @map("delivered_at") @db.Timestamptz(3)
+  readAt           DateTime?        @map("read_at") @db.Timestamptz(3)
+  /// Staff review of an assistant reply: GOOD or WRONG (with an optional note).
+  /// Patient messages only: answered, or passed to staff. NULL = waiting for the assistant.
+  handledAt        DateTime?        @map("handled_at") @db.Timestamptz(3)
+  reviewVerdict    String?          @map("review_verdict")
+  reviewNote       String?          @map("review_note")
+  reviewedByUserId String?          @map("reviewed_by_user_id") @db.Uuid
+  reviewedAt       DateTime?        @map("reviewed_at") @db.Timestamptz(3)
+  createdAt        DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant       Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [tenantId, conversationId], references: [tenantId, id], onDelete: Cascade)
+
+  @@index([tenantId, conversationId, createdAt])
+  @@index([tenantId, reviewVerdict])
+  @@map("messages")
+}
+
+/// Raw webhook deliveries, kept for debugging and replay. Platform-level (admin access only).
+model WebhookEvent {
+  id             String    @id @default(uuid()) @db.Uuid
+  provider       String
+  signatureValid Boolean   @map("signature_valid")
+  payload        Json
+  tenantId       String?   @map("tenant_id") @db.Uuid
+  processedAt    DateTime? @map("processed_at") @db.Timestamptz(3)
+  error          String?
+  receivedAt     DateTime  @default(now()) @map("received_at") @db.Timestamptz(3)
+
+  @@index([receivedAt])
+  @@map("webhook_events")
+}
+
+// ───────────── AI receptionist ─────────────
+
+model AiSettings {
+  id                  String    @id @default(uuid()) @db.Uuid
+  tenantId            String    @unique @map("tenant_id") @db.Uuid
+  /// The assistant only answers patients when switched on.
+  enabled             Boolean   @default(false)
+  assistantName       String    @default("Clinic Assistant") @map("assistant_name")
+  greeting            String?
+  /// Extra guidance from the clinic (tone, policies). Cannot override the safety rules.
+  extraInstructions   String?   @map("extra_instructions")
+  emergencyNumber     String    @default("112") @map("emergency_number")
+  /// Minutes without staff activity after which a handed-over chat goes back to the assistant (0 = never).
+  autoHandbackMinutes Int       @default(240) @map("auto_handback_minutes")
+  /// Today's notice for patients, e.g. "Dr. Rao is running 30 minutes late". Shown until noticeUntil.
+  notice              String?
+  noticeUntil         DateTime? @map("notice_until") @db.Timestamptz(3)
+  updatedAt           DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@map("ai_settings")
+}
+
+enum KnowledgeCategory {
+  FAQ
+  SERVICES
+  POLICY
+  INSURANCE
+  DIRECTIONS
+  OTHER
+}
+
+model KnowledgeItem {
+  id          String                   @id @default(uuid()) @db.Uuid
+  tenantId    String                   @map("tenant_id") @db.Uuid
+  category    KnowledgeCategory        @default(FAQ)
+  title       String
+  content     String
+  isPublished Boolean                  @default(true) @map("is_published")
+  /// Generated by Postgres from title + content (see migration); used for search only.
+  search      Unsupported("tsvector")? @default(dbgenerated())
+  createdAt   DateTime                 @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime                 @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([search], map: "knowledge_items_search_idx", type: Gin)
+  @@index([tenantId, isPublished])
+  @@map("knowledge_items")
+}
+
+model AiUsageLog {
+  id             String   @id @default(uuid()) @db.Uuid
+  tenantId       String   @map("tenant_id") @db.Uuid
+  conversationId String?  @map("conversation_id") @db.Uuid
+  provider       String
+  model          String
+  purpose        String
+  inputTokens    Int      @map("input_tokens")
+  outputTokens   Int      @map("output_tokens")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, createdAt])
+  @@map("ai_usage_logs")
+}
+
+/// Every time a chat was handed to staff, and why (for the assistant review page).
+model HandoverEvent {
+  id             String   @id @default(uuid()) @db.Uuid
+  tenantId       String   @map("tenant_id") @db.Uuid
+  conversationId String   @map("conversation_id") @db.Uuid
+  /// EMERGENCY, PATIENT_ASKED, ASSISTANT, SAFETY_FILTER, PROVIDER_ERROR, VOICE, MEDIA, LIMIT, NOT_CONNECTED, ASSISTANT_OFF
+  kind           String
+  reason         String
+  urgent         Boolean  @default(false)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant       Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [tenantId, conversationId], references: [tenantId, id], onDelete: Cascade)
+
+  @@index([tenantId, createdAt])
+  @@map("handover_events")
+}
+
+// ───────────── Notifications & templates ─────────────
+
+/// A WhatsApp message template in the clinic's WhatsApp Business Account. Needed for messages
+/// sent more than 24 hours after the patient last wrote (reminders). Meta reviews each one.
+model WaTemplate {
+  id             String   @id @default(uuid()) @db.Uuid
+  tenantId       String   @map("tenant_id") @db.Uuid
+  name           String
+  language       String
+  category       String
+  /// PENDING, APPROVED, REJECTED, PAUSED, DISABLED, … as reported by Meta; NOT_SUBMITTED / ERROR locally.
+  status         String
+  metaTemplateId String?  @map("meta_template_id")
+  reason         String?
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, name, language])
+  @@index([metaTemplateId])
+  @@map("wa_templates")
+}
+
+enum NotificationKind {
+  REMINDER_24H
+  REMINDER_2H
+  CONFIRMED
+  RESCHEDULED
+  CANCELLED
+  FOLLOW_UP
+  NO_SHOW
+  FEEDBACK
+  DOCTOR_UNAVAILABLE
+}
+
+enum NotificationStatus {
+  SENT
+  SKIPPED
+  FAILED
+}
+
+/// One row per notification attempt; the unique key makes every reminder send at most once.
+model AppointmentNotification {
+  id            String             @id @default(uuid()) @db.Uuid
+  tenantId      String             @map("tenant_id") @db.Uuid
+  appointmentId String             @map("appointment_id") @db.Uuid
+  kind          NotificationKind
+  /// The appointment time this notification is about (a reschedule gets new reminders).
+  startsAt      DateTime           @map("starts_at") @db.Timestamptz(3)
+  status        NotificationStatus
+  detail        String?
+  messageId     String?            @map("message_id") @db.Uuid
+  createdAt     DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([appointmentId, kind, startsAt])
+  @@index([tenantId, createdAt])
+  @@map("appointment_notifications")
+}
+
+/// Platform price list used to estimate costs (set by the platform admin; never invented).
+/// key examples: "whatsapp:utility:IN", "whatsapp:marketing:IN", "ai:<model>:input", "ai:<model>:output".
+/// unitPrice is per message for WhatsApp, per 1 million tokens for AI.
+model RateCard {
+  id        String   @id @default(uuid()) @db.Uuid
+  key       String   @unique
+  label     String
+  unitPrice Decimal  @map("unit_price") @db.Decimal(14, 6)
+  currency  String   @default("INR") @db.Char(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("rate_cards")
+}
+
+// ───────────── Plans ─────────────
+
+/// A subscription plan, created by the platform admin. Prices and limits are business decisions.
+model Plan {
+  id                       String   @id @default(uuid()) @db.Uuid
+  code                     String   @unique
+  name                     String
+  priceMonthly             Decimal  @map("price_monthly") @db.Decimal(12, 2)
+  currency                 String   @default("INR") @db.Char(3)
+  /// null = unlimited
+  maxDoctors               Int?     @map("max_doctors")
+  maxTeamMembers           Int?     @map("max_team_members")
+  maxConversationsPerMonth Int?     @map("max_conversations_per_month")
+  isActive                 Boolean  @default(true) @map("is_active")
+  createdAt                DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt                DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenants Tenant[]
+
+  @@map("plans")
+}

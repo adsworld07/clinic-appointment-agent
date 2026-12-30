@@ -1,0 +1,26 @@
+{
+  "name": "clinic-wa-platform",
+  "private": true,
+  "packageManager": "pnpm@9.15.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "db:setup": "scripts/setup-local-db.sh && pnpm --filter @clinic/shared build && pnpm --filter api db:deploy",
+    "demo": "scripts/demo.sh",
+    "demo:reset": "scripts/demo.sh --seed-only",
+    "dev:api": "pnpm --filter api start:dev",
+    "dev:web": "pnpm --filter web dev",
+    "build": "pnpm --filter @clinic/shared build && pnpm --filter api build && pnpm --filter web build",
+    "typecheck": "pnpm --filter @clinic/shared build && pnpm --filter api typecheck && pnpm --filter web typecheck",
+    "lint": "pnpm --filter api lint && pnpm --filter web lint",
+    "test": "pnpm --filter api test",
+    "test:e2e": "pnpm --filter api build && pnpm --filter web test:e2e"
+  },
+  "pnpm": {
+    "overrides": {
+      "effect@3": "^3.22.1",
+      "mysql2": "^3.25.0"
+    }
+  }
+}

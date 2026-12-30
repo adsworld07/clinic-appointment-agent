@@ -1,0 +1,13 @@
+**/node_modules
+**/.next
+**/.next-e2e
+**/.next-demo
+**/dist
+**/*.tsbuildinfo
+**/.env
+**/.env.*
+!**/.env.example
+**/test-results
+**/playwright-report
+apps/web/e2e/.outbox
+.git

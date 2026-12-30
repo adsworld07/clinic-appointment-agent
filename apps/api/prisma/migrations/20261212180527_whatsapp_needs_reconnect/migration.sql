@@ -1,0 +1,2 @@
+-- AlterEnum
+ALTER TYPE "WaAccountStatus" ADD VALUE 'NEEDS_RECONNECT';
