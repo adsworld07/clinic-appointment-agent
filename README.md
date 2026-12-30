@@ -1,6 +1,6 @@
 
 
-https://github.com/user-attachments/assets/de61878f-9ce7-4203-92bb-67fb37685a79
+
 
 # Clinic Appointment Agent
 
