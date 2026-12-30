@@ -1,3 +1,7 @@
+
+
+https://github.com/user-attachments/assets/de61878f-9ce7-4203-92bb-67fb37685a79
+
 # Clinic Appointment Agent
 
 An AI clinic appointment assistant that patients message through the WhatsApp Cloud API. It features conversational booking, deterministic workflow execution, clinic-level data isolation and human handoffs.
@@ -11,6 +15,11 @@ This is an independent Applied AI engineering project, not a commercial product.
 ## Demo video
 
 <!-- After publishing: drag demo-video/clinic-appointment-agent-demo.mp4 into this file on GitHub and put the link it creates here. -->
+
+
+https://github.com/user-attachments/assets/2d87ed3d-142d-4f77-8759-ab6ebdd3c432
+
+
 *The video (about 2.5 minutes, captioned) will be linked here when the repository is published.* It shows a patient asking for an appointment, Gemini finding the doctor's free times, the patient choosing one and confirming, and the booking in the clinic's diary. It then shows an emergency message, which is answered by a rule in code and not by Gemini.
 
 Until then, you can [run the same demo yourself](#run-it-locally).
